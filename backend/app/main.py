@@ -1,5 +1,7 @@
 import logging
 import os
+import asyncio
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -17,30 +19,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Initialize FastAPI application
-app = FastAPI(
-    title="Sarathi VehicleGPT API",
-    description="Enterprise Multi-Agent Vehicle Diagnostics, Data Ingestion, and RAG Knowledge Base API",
-    version="1.0.0"
-)
 
-# CORS configuration for cross-origin frontend interactions
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-# Request logging middleware
-app.add_middleware(LoggingMiddleware)
-
-# Register global validation and exception handlers
-register_exception_handlers(app)
-
-# Include v1 API routes prefixed with /api/v1
-app.include_router(api_router, prefix="/api/v1")
+async def pull_model_task(ollama_url: str, model_name: str):
+    """
+    Dedicated client session task to perform the model pull request.
+    """
+    import httpx
+    logger.info("Starting background pull for Ollama model '%s'...", model_name)
+    try:
+        async with httpx.AsyncClient(timeout=None) as client:
+            resp = await client.post(f"{ollama_url}/api/pull", json={"name": model_name})
+            if resp.status_code == 200:
+                logger.info("Successfully pulled model '%s' to Ollama.", model_name)
+            else:
+                logger.warning("Ollama returned status %d while pulling '%s'.", resp.status_code, model_name)
+    except Exception as e:
+        logger.error("Exception occurred while pulling model '%s': %s", model_name, str(e))
 
 
 async def auto_pull_ollama_models():
@@ -66,8 +60,8 @@ async def auto_pull_ollama_models():
                 for model in required_models:
                     if not any(model in m_name or m_name in model for m_name in pulled_models):
                         logger.info("Ollama model '%s' not found. Initiating background pull...", model)
-                        # Fire-and-forget background pull request
-                        asyncio.create_task(client.post(f"{ollama_url}/api/pull", json={"name": model}, timeout=None))
+                        # Fire-and-forget background pull request with its own client session
+                        asyncio.create_task(pull_model_task(ollama_url, model))
                     else:
                         logger.info("Ollama model '%s' is already pulled.", model)
             else:
@@ -76,10 +70,37 @@ async def auto_pull_ollama_models():
         logger.info("Ollama service not running or unreachable: %s. Using local adaptive heuristics fallback.", str(e))
 
 
-@app.on_event("startup")
-async def startup_event():
-    import asyncio
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     asyncio.create_task(auto_pull_ollama_models())
+    yield
+
+
+# Initialize FastAPI application
+app = FastAPI(
+    title="Sarathi VehicleGPT API",
+    description="Enterprise Multi-Agent Vehicle Diagnostics, Data Ingestion, and RAG Knowledge Base API",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# CORS configuration for cross-origin frontend interactions
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+# Request logging middleware
+app.add_middleware(LoggingMiddleware)
+
+# Register global validation and exception handlers
+register_exception_handlers(app)
+
+# Include v1 API routes prefixed with /api/v1
+app.include_router(api_router, prefix="/api/v1")
 
 
 
