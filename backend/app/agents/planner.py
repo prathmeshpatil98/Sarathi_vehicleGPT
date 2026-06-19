@@ -206,9 +206,233 @@ class QueryPlannerService:
     Planner service that calls Ollama using structured output wrappers
     to convert user questions into validated JSON Query Plans.
     """
-    def __init__(self, model_name: str = "llama3:8b", base_url: str = "http://localhost:11434"):
-        self.model_name = model_name
-        self.base_url = base_url
+    def __init__(self, model_name: Optional[str] = None, base_url: Optional[str] = None):
+        self.model_name = model_name or os.getenv("OLLAMA_MODEL", "llama3:8b")
+        self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+
+    def _heuristic_plan(self, question: str) -> QueryPlan:
+        """
+        Regex and keyword-based offline backup planner.
+        Parses VIN, UUID, DTCs, and sensor keywords to compile a valid QueryPlan.
+        """
+        import re
+        q = question.lower().strip()
+        
+        # Regex definitions
+        uuid_pattern = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        vin_pattern = r"\b[a-hj-npr-z0-9A-HJ-NPR-Z]{17}\b"
+        dtc_pattern = r"\b[pPdDbBcCuU]\d{4}\b"
+        
+        uuid_match = re.search(uuid_pattern, question)
+        vin_match = re.search(vin_pattern, question)
+        dtc_match = re.search(dtc_pattern, question)
+        
+        steps = []
+        explanation = "Parsed queries using static programmatic analysis rules."
+        
+        if uuid_match:
+            uuid_str = uuid_match.group(0)
+            # Step 0: Get vehicle by ID
+            steps.append(QueryStep(
+                entity="vehicles",
+                operation="fetch",
+                filters=[FilterCondition(field="id", operator="eq", value=uuid_str)],
+                limit=1
+            ))
+            
+            # Step 1: Check what they want from the vehicle
+            if any(k in q for k in ("signal", "telemetry", "rpm", "speed", "temp", "coolant", "volt", "battery", "sensor")):
+                op = "fetch"
+                agg_func = None
+                agg_target = None
+                
+                # Check for aggregates
+                if "avg" in q or "average" in q:
+                    op = "aggregate"
+                    agg_func = "avg"
+                    agg_target = "value"
+                elif "max" in q or "maximum" in q or "peak" in q:
+                    op = "aggregate"
+                    agg_func = "max"
+                    agg_target = "value"
+                elif "min" in q or "minimum" in q:
+                    op = "aggregate"
+                    agg_func = "min"
+                    agg_target = "value"
+                elif "count" in q:
+                    op = "count"
+                
+                # Check for specific signal names
+                filters = [FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")]
+                if "rpm" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%rpm%"))
+                elif "coolant" in q or "temp" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%temp%"))
+                elif "speed" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%speed%"))
+                elif "volt" in q or "battery" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%volt%"))
+                    
+                steps.append(QueryStep(
+                    entity="signals",
+                    operation=op,
+                    filters=filters,
+                    aggregation_func=agg_func,
+                    aggregation_target=agg_target,
+                    limit=200
+                ))
+                explanation = f"Fetched and processed telemetry signals for vehicle ID {uuid_str}."
+                
+            elif any(k in q for k in ("fault", "dtc", "code")):
+                steps.append(QueryStep(
+                    entity="fault_codes",
+                    operation="fetch",
+                    filters=[FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")],
+                    limit=50
+                ))
+                explanation = f"Fetched active diagnostic fault trouble codes for vehicle ID {uuid_str}."
+                
+            elif any(k in q for k in ("rca", "root cause")):
+                steps.append(QueryStep(
+                    entity="rca_results",
+                    operation="fetch",
+                    filters=[FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")],
+                    limit=10
+                ))
+                explanation = f"Retrieved isolated root cause analyses for vehicle ID {uuid_str}."
+                
+            elif any(k in q for k in ("report", "diagnostic")):
+                steps.append(QueryStep(
+                    entity="reports",
+                    operation="fetch",
+                    filters=[FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")],
+                    limit=10
+                ))
+                explanation = f"Retrieved compiled system diagnostic reports for vehicle ID {uuid_str}."
+                
+        elif vin_match:
+            vin_str = vin_match.group(0).upper()
+            # Step 0: Get vehicle by VIN
+            steps.append(QueryStep(
+                entity="vehicles",
+                operation="fetch",
+                filters=[FilterCondition(field="vin", operator="eq", value=vin_str)],
+                limit=1
+            ))
+            
+            # Step 1: Check keywords
+            if any(k in q for k in ("signal", "telemetry", "rpm", "speed", "temp", "coolant", "volt", "battery", "sensor")):
+                op = "fetch"
+                agg_func = None
+                agg_target = None
+                
+                if "avg" in q or "average" in q:
+                    op = "aggregate"
+                    agg_func = "avg"
+                    agg_target = "value"
+                elif "max" in q or "maximum" in q or "peak" in q:
+                    op = "aggregate"
+                    agg_func = "max"
+                    agg_target = "value"
+                elif "min" in q or "minimum" in q:
+                    op = "aggregate"
+                    agg_func = "min"
+                    agg_target = "value"
+                
+                filters = [FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")]
+                if "rpm" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%rpm%"))
+                elif "coolant" in q or "temp" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%temp%"))
+                elif "speed" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%speed%"))
+                elif "volt" in q or "battery" in q:
+                    filters.append(FilterCondition(field="name", operator="like", value="%volt%"))
+                    
+                steps.append(QueryStep(
+                    entity="signals",
+                    operation=op,
+                    filters=filters,
+                    aggregation_func=agg_func,
+                    aggregation_target=agg_target,
+                    limit=200
+                ))
+                explanation = f"Fetched and processed telemetry signals for vehicle VIN {vin_str}."
+                
+            elif any(k in q for k in ("fault", "dtc", "code")):
+                steps.append(QueryStep(
+                    entity="fault_codes",
+                    operation="fetch",
+                    filters=[FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")],
+                    limit=50
+                ))
+                explanation = f"Fetched active diagnostic fault trouble codes for vehicle VIN {vin_str}."
+                
+            elif any(k in q for k in ("rca", "root cause")):
+                steps.append(QueryStep(
+                    entity="rca_results",
+                    operation="fetch",
+                    filters=[FilterCondition(field="vehicle_id", operator="eq", value="$step_0.id")],
+                    limit=10
+                ))
+                explanation = f"Retrieved isolated root cause analyses for vehicle VIN {vin_str}."
+                
+        else:
+            # Generic lists if no vehicle specifies
+            if "vehicle" in q:
+                steps.append(QueryStep(
+                    entity="vehicles",
+                    operation="fetch",
+                    limit=50
+                ))
+                explanation = "Fetched vehicle registry index table."
+            elif any(k in q for k in ("fault", "dtc", "code", "misfire")):
+                if dtc_match:
+                    dtc_str = dtc_match.group(0).upper()
+                    steps.append(QueryStep(
+                        entity="fault_codes",
+                        operation="fetch",
+                        filters=[FilterCondition(field="code", operator="eq", value=dtc_str)],
+                        limit=50
+                    ))
+                    explanation = f"Fetched vehicle instances matching DTC code {dtc_str}."
+                else:
+                    steps.append(QueryStep(
+                        entity="fault_codes",
+                        operation="fetch",
+                        limit=50
+                    ))
+                    explanation = "Fetched active vehicle trouble codes log."
+            elif any(k in q for k in ("rca", "root cause")):
+                steps.append(QueryStep(
+                    entity="rca_results",
+                    operation="fetch",
+                    limit=50
+                ))
+                explanation = "Fetched root cause isolation history index."
+            elif any(k in q for k in ("signal", "telemetry", "sensor")):
+                steps.append(QueryStep(
+                    entity="signals",
+                    operation="fetch",
+                    limit=50
+                ))
+                explanation = "Fetched recent sensor telemetry records."
+            else:
+                # Default fallback
+                steps.append(QueryStep(
+                    entity="vehicles",
+                    operation="fetch",
+                    limit=50
+                ))
+                explanation = "Awaiting diagnostics target (VIN/UUID) or specific query topic."
+                
+        plan = QueryPlan(
+            original_question=question,
+            steps=steps,
+            explanation=explanation
+        )
+        QueryPlanValidator.validate(plan)
+        return plan
 
     async def plan(self, question: str, current_time: Optional[datetime] = None) -> QueryPlan:
         """
@@ -266,5 +490,9 @@ class QueryPlannerService:
         except PlannerValidationError:
             raise
         except Exception as e:
-            logger.error("LLM Query Planner invocation failed: %s", str(e))
-            raise PlannerValidationError(f"Failed to generate query plan: {str(e)}") from e
+            logger.warning("LLM Query Planner invocation failed: %s. Using Regex/Keyword Heuristic Fallback.", str(e))
+            try:
+                return self._heuristic_plan(question)
+            except Exception as fe:
+                logger.error("Query Planner Heuristic Fallback also failed: %s", str(fe))
+                raise PlannerValidationError(f"Failed to generate query plan: {str(e)}") from e

@@ -12,7 +12,7 @@ client = TestClient(app)
 
 def test_health_check() -> None:
     """Tests the root health check endpoint."""
-    response = client.get("/")
+    response = client.get("/health")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"

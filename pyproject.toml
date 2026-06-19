@@ -20,6 +20,13 @@ dependencies = [
     "langchain-ollama>=0.1.0",
     "streamlit>=1.20.0",
     "plotly>=5.10.0",
-    "httpx>=0.24.0"
+    "httpx>=0.24.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.22.0",
+    "qdrant-client>=1.6.0",
+    "langchain-qdrant>=0.1.0",
+    "bcrypt>=4.0.0",
+    "pyjwt>=2.8.0",
+    "python-multipart>=0.0.5"
 ]
 

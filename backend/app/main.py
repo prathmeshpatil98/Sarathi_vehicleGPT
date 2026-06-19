@@ -1,6 +1,9 @@
 import logging
+import os
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
@@ -40,10 +43,50 @@ register_exception_handlers(app)
 app.include_router(api_router, prefix="/api/v1")
 
 
-@app.get("/", tags=["health"], status_code=status.HTTP_200_OK)
+async def auto_pull_ollama_models():
+    """
+    Asynchronously queries Ollama registry, pre-pulling llama3:8b and nomic-embed-text
+    in the background if they do not exist. Prevents cold-start request blocks.
+    """
+    import httpx
+    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    logger.info("Checking Ollama model availability at %s...", ollama_url)
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{ollama_url}/api/tags")
+            if resp.status_code == 200:
+                tags = resp.json().get("models", [])
+                pulled_models = [m["name"] for m in tags]
+                
+                required_models = [
+                    os.getenv("OLLAMA_MODEL", "llama3:8b"),
+                    os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+                ]
+                
+                for model in required_models:
+                    if not any(model in m_name or m_name in model for m_name in pulled_models):
+                        logger.info("Ollama model '%s' not found. Initiating background pull...", model)
+                        # Fire-and-forget background pull request
+                        asyncio.create_task(client.post(f"{ollama_url}/api/pull", json={"name": model}, timeout=None))
+                    else:
+                        logger.info("Ollama model '%s' is already pulled.", model)
+            else:
+                logger.warning("Ollama tags endpoint returned status %d. Fallback active.", resp.status_code)
+    except Exception as e:
+        logger.info("Ollama service not running or unreachable: %s. Using local adaptive heuristics fallback.", str(e))
+
+
+@app.on_event("startup")
+async def startup_event():
+    import asyncio
+    asyncio.create_task(auto_pull_ollama_models())
+
+
+
+@app.get("/health", tags=["health"], status_code=status.HTTP_200_OK)
 async def health_check():
     """
-    Root endpoint serving basic health check details.
+    Health check endpoint serving basic details.
     """
     return {
         "status": "healthy",
@@ -51,3 +94,23 @@ async def health_check():
         "version": "1.0.0",
         "environment": settings.ENV
     }
+
+
+# Serve React Frontend static files from frontend/dist
+frontend_dist = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist"))
+# Fallback check for Docker context structure where WORKDIR is /app
+if not os.path.exists(frontend_dist):
+    frontend_dist = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"))
+
+
+@app.exception_handler(404)
+async def custom_404_handler(request, exc):
+    if not request.url.path.startswith("/api/"):
+        index_path = os.path.join(frontend_dist, "index.html")
+        if os.path.exists(index_path):
+            return FileResponse(index_path)
+    return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+
+if os.path.exists(frontend_dist):
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

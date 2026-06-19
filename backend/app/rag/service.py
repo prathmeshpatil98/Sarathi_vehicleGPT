@@ -173,10 +173,44 @@ class RAGService:
             ])
             answer_text = response.content
         except Exception as e:
-            logger.error("RAG LLM invocation failed: %s", str(e))
+            logger.warning("RAG LLM invocation failed: %s. Using programmatic fallback from retrieved context blocks.", str(e))
+            
+            fallback_sentences = []
+            active_citations = []
+            
+            for idx, doc in enumerate(docs):
+                block_id = idx + 1
+                source_name = doc.metadata.get("filename", "Manual")
+                source_type = doc.metadata.get("source_type", "reference")
+                
+                snippet = doc.page_content.strip()
+                snippet_clean = " ".join(snippet.split())
+                if len(snippet_clean) > 180:
+                    snippet_summary = snippet_clean[:180] + "..."
+                else:
+                    snippet_summary = snippet_clean
+                
+                fallback_sentences.append(
+                    f"According to technical reference '{source_name}' ({source_type.upper()}): "
+                    f"\"{snippet_summary}\" [{block_id}]"
+                )
+                
+                active_citations.append(Citation(
+                    id=block_id,
+                    source_type=source_type,
+                    filename=source_name,
+                    snippet=snippet,
+                    page_number=doc.metadata.get("page_number")
+                ))
+            
+            answer_text = (
+                f"Adaptive Offline Mode: Retained search context references from vector library due to server connection availability. "
+                f"Excerpts:\n\n" + "\n\n".join(fallback_sentences)
+            )
+            
             return RAGQueryResponse(
-                answer=f"Error generating answer: {str(e)}",
-                citations=[]
+                answer=answer_text,
+                citations=active_citations
             )
 
         # 4. Extract which citations were actually referenced in the answer text
